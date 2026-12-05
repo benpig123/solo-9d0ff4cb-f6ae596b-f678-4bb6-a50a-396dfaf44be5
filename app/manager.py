@@ -8,22 +8,27 @@
 构建步骤依赖：
     prepare_a ┐
               ├─ compile_a ┐
-    prepare_b ┘            ├─ package
+    prepare_b ┘            ├─ package ─ verify
                  compile_b ┘
 
 任一编译步骤失败 => 本次构建标记为失败，所有尚未开工的步骤撤下（cancelled）；
 已经启动的子进程允许自然退出，进程退出、工位归还后构建才进入终态；
 其他构建不受影响，继续竞争空闲工位。
+
+打包（package）成功后，verify 步骤启动独立 Python 进程，只从待交付 ZIP 导入
+a/b 两个子模块并核对常量与函数返回值；验包失败时同样标记构建失败，且不开放下载。
 """
 
 from __future__ import annotations
 
 import os
+import py_compile
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -33,14 +38,19 @@ PREPARE_B = "prepare_b"
 COMPILE_A = "compile_a"
 COMPILE_B = "compile_b"
 PACKAGE = "package"
+VERIFY = "verify"
 
-STEP_ORDER = [PREPARE_A, PREPARE_B, COMPILE_A, COMPILE_B, PACKAGE]
+# 两个样例子模块的固定常量，验包阶段逐一核对（与 prepare_worker 生成的一致）。
+SAMPLE_VALUES = {"a": 1, "b": 2}
+
+STEP_ORDER = [PREPARE_A, PREPARE_B, COMPILE_A, COMPILE_B, PACKAGE, VERIFY]
 STEP_LABELS = {
     PREPARE_A: "准备子模块 A",
     PREPARE_B: "准备子模块 B",
     COMPILE_A: "编译字节码 A",
     COMPILE_B: "编译字节码 B",
     PACKAGE: "打包产物",
+    VERIFY: "验包（独立进程导入）",
 }
 STEP_DEPENDENCIES = {
     PREPARE_A: [],
@@ -48,6 +58,7 @@ STEP_DEPENDENCIES = {
     COMPILE_A: [PREPARE_A],
     COMPILE_B: [PREPARE_B],
     PACKAGE: [COMPILE_A, COMPILE_B],
+    VERIFY: [PACKAGE],
 }
 
 STEP_STATES = ("pending", "queued", "running", "success", "failed", "cancelled")
@@ -59,6 +70,14 @@ STEP_TIMEOUT = int(os.environ.get("CI_STEP_TIMEOUT", "120"))
 # 样例可选项。
 SLOW_CHOICES = ("none", "a", "b", "both")
 BROKEN_CHOICES = ("none", "a", "b")
+# 打包方式：source=源码+字节码（现状）；bytecode=只含字节码（离线交付）。
+PACKAGE_FORMATS = ("source", "bytecode")
+PACKAGE_FORMAT_LABELS = {
+    "source": "源码 + 字节码",
+    "bytecode": "仅字节码",
+}
+# 内置样例：编译通过但导入时报错（用于演示验包失败）。
+IMPORT_BROKEN_CHOICES = ("none", "a", "b")
 
 
 class WorkstationPool:
@@ -146,6 +165,8 @@ class Build:
     slow: str
     broken_module: str
     created_at: float
+    package_format: str = "source"
+    import_broken: str = "none"
     state: str = "running"
     artifact_path: Optional[str] = None
     finished_at: Optional[float] = None
@@ -158,6 +179,9 @@ class Build:
             "name": self.name,
             "slow": self.slow,
             "broken_module": self.broken_module,
+            "package_format": self.package_format,
+            "package_format_label": PACKAGE_FORMAT_LABELS[self.package_format],
+            "import_broken": self.import_broken,
             "state": self.state,
             "artifact_path": self.artifact_path,
             "created_at": self.created_at,
@@ -205,7 +229,14 @@ class BuildManager:
             return new_capacity
 
     # ------------------------------------------------------------------ 提交
-    def submit_build(self, name: str, slow: str, broken_module: str) -> Build:
+    def submit_build(
+        self,
+        name: str,
+        slow: str,
+        broken_module: str,
+        package_format: str = "source",
+        import_broken: str = "none",
+    ) -> Build:
         name = (name or "").strip() or f"build-{int(time.time())}"
         if len(name) > 64:
             raise ValueError("构建名称过长（最多 64 字符）")
@@ -213,6 +244,10 @@ class BuildManager:
             raise ValueError(f"slow 取值非法: {slow}")
         if broken_module not in BROKEN_CHOICES:
             raise ValueError(f"broken_module 取值非法: {broken_module}")
+        if package_format not in PACKAGE_FORMATS:
+            raise ValueError(f"package_format 取值非法: {package_format}")
+        if import_broken not in IMPORT_BROKEN_CHOICES:
+            raise ValueError(f"import_broken 取值非法: {import_broken}")
 
         build_id = uuid.uuid4().hex[:12]
         workdir = os.path.join(self.workspaces_dir, build_id)
@@ -225,6 +260,8 @@ class BuildManager:
             slow=slow,
             broken_module=broken_module,
             created_at=time.time(),
+            package_format=package_format,
+            import_broken=import_broken,
         )
         for step_name in STEP_ORDER:
             build.steps[step_name] = Step(
@@ -268,6 +305,11 @@ class BuildManager:
             "can_change_capacity": active == 0,
             "slow_choices": list(SLOW_CHOICES),
             "broken_choices": list(BROKEN_CHOICES),
+            "package_formats": [
+                {"value": value, "label": PACKAGE_FORMAT_LABELS[value]}
+                for value in PACKAGE_FORMATS
+            ],
+            "import_broken_choices": list(IMPORT_BROKEN_CHOICES),
         }
 
     def get_build(self, build_id: str) -> Optional[Build]:
@@ -329,6 +371,10 @@ class BuildManager:
         self._lock.notify_all()
 
     # ------------------------------------------------------------------ 执行
+    def _artifact_path(self, build: Build) -> str:
+        suffix = "_bytecode" if build.package_format == "bytecode" else ""
+        return os.path.join(self.artifacts_dir, f"artifact_{build.id}{suffix}.zip")
+
     def _command_for(self, build: Build, step_name: str) -> list[str]:
         workers_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
         if step_name in (PREPARE_A, PREPARE_B):
@@ -343,14 +389,38 @@ class BuildManager:
         if step_name in (COMPILE_A, COMPILE_B):
             module = "a" if step_name == COMPILE_A else "b"
             slow = "1" if build.slow in ("both", module) else "0"
+            # 导入期报错的样例在编译阶段写入源码，保证 py_compile 仍能通过。
+            broken = "1" if (
+                (module == "a" and build.import_broken == "a")
+                or (module == "b" and build.import_broken == "b")
+            ) else "0"
             script = os.path.join(workers_dir, "compile_worker.py")
-            return [self._python_exe, script, build.workdir, module, slow]
+            return [self._python_exe, script, build.workdir, module, slow, broken]
+
+        if step_name == VERIFY:
+            # 独立 Python 进程，只从待交付 ZIP 导入两个子模块并核对样例。
+            # -I 隔离模式：忽略 PYTHON* 环境变量与用户 site，避免工作区源码被误导入。
+            script = os.path.join(workers_dir, "verify_worker.py")
+            return [
+                self._python_exe,
+                "-I",
+                script,
+                build.artifact_path or "",
+                build.package_format,
+                ",".join(f"{m}={v}" for m, v in SAMPLE_VALUES.items()),
+            ]
 
         # package
-        artifact = os.path.join(self.artifacts_dir, f"artifact_{build.id}.zip")
+        artifact = self._artifact_path(build)
         build.artifact_path = artifact
         script = os.path.join(workers_dir, "package_worker.py")
-        return [self._python_exe, script, build.workdir, artifact]
+        return [
+            self._python_exe,
+            script,
+            build.workdir,
+            artifact,
+            build.package_format,
+        ]
 
     def _run_step(self, build: Build, step: Step) -> None:
         """执行单个步骤：抢工位 -> 启动子进程 -> 等子进程退出 -> 归还工位。"""

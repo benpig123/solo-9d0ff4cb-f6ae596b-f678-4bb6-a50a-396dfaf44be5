@@ -9,9 +9,13 @@
   </h2>
   <p class="dim">
     名称：{{ build.name }} ｜ 放慢编译：{{ build.slow }} ｜ 语法错误模块：{{ build.broken_module }}
+    ｜ 打包方式：{{ build.package_format_label }} ｜ 导入失败样例：{{ build.import_broken }}
   </p>
-  {% if build.state == 'success' %}
-  <p><a class="dl big" href="{{ url_for('download_artifact', build_id=build.id) }}">⬇ 下载成功产物 artifact_{{ build.id }}.zip</a></p>
+  {% set verify = build.steps[5] %}
+  {% if build.state == 'success' and verify.state == 'success' %}
+  <p><a class="dl big" href="{{ url_for('download_artifact', build_id=build.id) }}">⬇ 下载验包通过的产物 artifact_{{ build.id }}{% if build.package_format == 'bytecode' %}_bytecode{% endif %}.zip</a></p>
+  {% elif build.state == 'failed' and verify.state == 'failed' %}
+  <p class="error-msg">验包未通过：独立 Python 进程无法从交付 zip 导入样例，本构建不开放下载。</p>
   {% endif %}
 
   <h3>步骤结果</h3>

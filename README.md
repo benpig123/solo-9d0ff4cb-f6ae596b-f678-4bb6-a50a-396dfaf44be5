@@ -2,8 +2,13 @@
 
 一个面向共享 CI 主机的轻量构建页面：可配置工位（并发资源槽）总数，运行中也能继续
 提交构建，每份样例经历「准备两个独立 Python 子模块 → 分别在独立子进程中编译为
-字节码 → 全部成功后打包 zip」的流水线，页面实时展示工位占用与各步骤结果，成功
-产物可下载。
+字节码 → 全部成功后打包 zip → 独立进程只从 zip 导入验包」的流水线，页面实时展示
+工位占用与各步骤结果，**验包通过后**产物才可下载。
+
+面向离线运行机交付时，可在提交表单选择「仅字节码」打包方式：产物 zip 只含
+`a/__init__.pyc`、`b/__init__.pyc`，同版本 Python（CPython 3.11）可直接
+`import a, b`。构建完成后自动启动独立 Python 进程（`python -I`），**只**从该 zip
+导入两个子模块并核对样例常量与函数返回值，结果在网页上单独展示。
 
 ## 快速开始（Docker Compose）
 
@@ -32,31 +37,39 @@ python -m app            # Flask 开发服务器，监听 :8000
 2. **提交构建**：运行中可继续提交，抢不到工位的步骤进入 `queued` 排队。
    每份样例可选：
    - 放慢编译：`none / a / b / both`，被选中的模块编译前 sleep 3s，便于观察占用；
-   - 注入语法错误：`none / a / b`，对应模块的准备阶段写入带 `SyntaxError` 的源码。
-3. **构建步骤**（准备/编译/打包共用工位）：
+   - 注入语法错误：`none / a / b`，对应模块的准备阶段写入带 `SyntaxError` 的源码；
+   - 打包方式：`source`（源码 + 字节码，现状）或 `bytecode`（仅字节码，离线交付）；
+   - 内置导入失败样例：`none / a / b`，对应模块源码合法、编译通过，但模块级
+     `raise` 使其在导入时报错（用于演示验包失败，产物不开放下载）。
+3. **构建步骤**（准备/编译/打包/验包共用工位）：
 
    ```
    prepare_a ┐
              ├─ compile_a ┐
-   prepare_b ┘            ├─ package
+   prepare_b ┘            ├─ package ─ verify
                 compile_b ┘
    ```
 
    每个步骤都是 `python <worker>` 启动的**独立子进程**：
    - `app/workers/prepare_worker.py`：生成 `src/{a,b}/__init__.py` 独立子模块；
-   - `app/workers/compile_worker.py`：`py_compile` 编译为 `__pycache__/*.pyc`，
-     语法错误时非零退出；
-   - `app/workers/package_worker.py`：校验两个 pyc 均存在后打 zip 产物。
-4. **失败语义**：任一编译（或任意步骤）失败 →
+   - `app/workers/compile_worker.py`：`py_compile` 编译为 `__pycache__/*.pyc`
+     （`UNCHECKED_HASH` 失效模式，保证脱源码后可被 zipimport 加载），
+     语法错误时非零退出；注入了导入失败样例时在源码末尾追加模块级 `raise`；
+   - `app/workers/package_worker.py`：校验两个 pyc 后按打包方式打 zip；
+   - `app/workers/verify_worker.py`：以 `python -I` 独立进程运行，`sys.path` 只保留
+     交付 zip 与标准库路径，`import a, b` 后核对 `__file__` 在 zip 内、`VALUE` 常量与
+     `add(2, 3)` 返回值。仅字节码产物还断言 zip 内不含任何 `.py`。
+4. **失败语义**：任一编译（或任意步骤，含验包）失败 →
    - 本次构建标记 `failed`，所有尚未开工的依赖步骤置为 `cancelled`（撤下），
      不会启动子进程；
    - 已启动的子进程允许自然退出，**进程退出后才释放工位**（信号量在 finally 中
      归还），构建进入终态；
    - 其他构建完全不受影响，继续竞争空闲工位；
-   - 失败构建无产物，下载路由返回 404。
-5. **页面展示**：工位总数/占用/空闲、每个占用工位对应的构建 ID、每个构建的五步
-   状态徽章、工位编号、子进程退出码与日志；成功构建提供 zip 下载。列表页每 2s
-   轮询 `/api/state` 自动刷新。
+   - 验包失败时 zip 可能已在磁盘上，但构建 failed，下载路由返回 404、页面不显示
+     下载入口；编译失败构建同样无产物。
+5. **页面展示**：工位总数/占用/空闲、每个占用工位对应的构建 ID、每个构建的六步
+   状态徽章、工位编号、子进程退出码与日志；列表页与详情页分别显示「打包」和
+   「验包」结果，验包通过才显示 zip 下载链接。列表页每 2s 轮询 `/api/state` 自动刷新。
 
 ## 目录结构
 
@@ -67,8 +80,9 @@ app/
 ├── manager.py             # WorkstationPool 工位池 + BuildManager 调度核心
 ├── workers/
 │   ├── prepare_worker.py  # 子进程：准备独立子模块源码
-│   ├── compile_worker.py  # 子进程：py_compile 字节码编译（支持慢/语法错误）
-│   └── package_worker.py  # 子进程：打包 zip 并校验
+│   ├── compile_worker.py  # 子进程：py_compile 字节码编译（支持慢/语法错误/导入失败样例）
+│   ├── package_worker.py  # 子进程：按 source|bytecode 打包 zip 并校验
+│   └── verify_worker.py   # 子进程：python -I 只从交付 zip 导入并核对样例
 ├── templates/             # base/index/build/error 四个模板
 └── static/                # 样式与轮询脚本
 tests/selftest.py          # 端到端自测（无需 pytest）
@@ -94,14 +108,17 @@ Dockerfile, docker-compose.yml, requirements.txt
 python tests/selftest.py
 ```
 
-覆盖：单工位正常构建全链路、单工位编译失败撤下、慢编译失败时工位在进程退出后
-才归还、失败构建与正常构建并行互不影响、工位调整锁定/非法值、全部 HTTP 路由与
-产物下载权限。
+覆盖：单工位正常构建全链路（含验包，单工位复用）、仅字节码交付并用独立
+Python 进程只从 zip 导入核对、内置导入失败样例导致验包失败且无下载、单工位编译
+失败撤下、慢编译失败时工位在进程退出后才归还、失败构建与正常构建并行互不影响、
+工位调整锁定/非法值、全部 HTTP 路由与产物下载权限（含验包失败的 404）。
 
 ## 已知余项 / 取舍
 
 - 构建状态与历史保存在单进程内存中，重启即丢（产物在卷中保留但无索引）；
   多机/多进程部署需换 Redis/数据库，当前按单机共享 CI 的范围实现。
+- 字节码 zip 只保证同版本 CPython 可导入（pyc magic 随版本变化）；跨版本交付
+  需在目标版本上编译，或在交付包内附带源码（选 `source` 打包方式）。
 - 没有鉴权与 CSRF 防护，定位为可信内网工具；暴露公网前需加认证。
 - 未提供“手动取消构建”按钮（取消机制已在内部用于失败撤下，可低成本扩展）。
 - 本环境未安装 Docker，Compose 配置仅做了结构校验，未实际 `docker compose up`

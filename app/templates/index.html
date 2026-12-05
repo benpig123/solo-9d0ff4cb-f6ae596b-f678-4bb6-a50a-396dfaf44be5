@@ -50,8 +50,24 @@
         <option value="b">模块 B 语法错误</option>
       </select>
     </label>
+    <label>打包方式
+      <select name="package_format">
+        {% for fmt in package_formats %}
+        <option value="{{ fmt }}"{% if fmt == 'source' %} selected{% endif %}>{{ package_format_labels[fmt] }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>内置导入失败样例
+      <select name="import_broken">
+        <option value="none" selected>无（正常样例）</option>
+        <option value="a">模块 A（编译通过、导入报错）</option>
+        <option value="b">模块 B（编译通过、导入报错）</option>
+      </select>
+    </label>
     <button type="submit">提交构建</button>
   </form>
+  <p class="hint">「仅字节码」产物只含 a/、b/ 两个 <code>__init__.pyc</code>，同版本 Python 可直接
+    <code>import a, b</code>；构建成功后会自动启动独立 Python 进程，只从该 zip 导入并核对样例常量与函数返回值。</p>
 </section>
 
 <section class="card">
@@ -72,15 +88,18 @@
         </td>
         <td><span class="badge state-{{ b.state }}">{{
           {'running':'运行中','success':'成功','failed':'失败'}[b.state] }}</span></td>
-        <td class="dim">放慢={{ b.slow }} · 语法错误={{ b.broken_module }}</td>
+        <td class="dim">放慢={{ b.slow }} · 语法错误={{ b.broken_module }}<br>
+          打包={{ b.package_format_label }} · 导入失败={{ b.import_broken }}</td>
         <td>
           {% for s in b.steps %}
           <span class="step-pill state-{{ s.state }}" title="{{ s.label }}{% if s.slot_id %} · {{ s.slot_id }}{% endif %}">{{ s.label[:2] }}·{{
             {'pending':'等待','queued':'排队','running':'运行','success':'成功','failed':'失败','cancelled':'撤下'}[s.state] }}</span>
           {% endfor %}
+          <div class="dim">打包：{{ {'pending':'等待','queued':'排队','running':'进行中','success':'成功','failed':'失败','cancelled':'撤下'}[b.steps[4].state] }}
+            · 验包：{{ {'pending':'等待','queued':'排队','running':'进行中','success':'通过','failed':'未通过','cancelled':'未执行'}[b.steps[5].state] }}</div>
         </td>
         <td>
-          {% if b.state == 'success' %}
+          {% if b.state == 'success' and b.steps[5].state == 'success' %}
           <a class="dl" href="{{ url_for('download_artifact', build_id=b.id) }}">下载 zip</a>
           {% else %}—{% endif %}
         </td>
